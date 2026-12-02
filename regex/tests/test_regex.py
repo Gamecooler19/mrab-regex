@@ -4509,6 +4509,30 @@ thing
         self.assertEqual(regex.findall(r'a|(?i:\{x)', 'A a {X {x'), ['a', '{X', '{x'])
         self.assertEqual(regex.findall('(?i)\u212A|\\{\\*', 'k K \u212A {*'), ['k', 'K', '\u212A', '{*'])
 
+        # Git issue 397: Left recursion runs out of memory
+        self.assertEqual(regex.search(r"(?P<e>[cd]|(?&e))", "a"), None)
+        self.assertEqual(regex.search(r"(?P<e>[cd]|(?&e))", "c").group(), "c")
+        self.assertEqual(regex.search(r"(?(DEFINE)(?P<e>x|(?&e)y))(?&e)",
+          "z"), None)
+        self.assertEqual(regex.search(r"(?(DEFINE)(?P<e>x|(?&e)y))(?&e)",
+          "x").group(), "x")
+        self.assertEqual(regex.search(r"(?R)?a", "a").group(), "a")
+        self.assertEqual(regex.search(r"(?(DEFINE)(?P<a>(?&b)x|y)(?P<b>(?&a)z|w))(?&a)",
+          "wx").group(), "wx")
+        self.assertEqual(regex.search(r"(?(DEFINE)(?P<e>[cd]|(?&e))(?P<t>(?&e):(?&e)))(?&t)",
+          "a[14]"), None)
+        self.assertEqual(regex.search(r"(?(DEFINE)(?P<e>x|(?&e)y|(?&e)z))(?&e)$",
+          "x" + "y" * 200 + "!"), None)
+        self.assertEqual(regex.findall(r"(?P<e>[cd]|(?&e))", "acbd"), ["c", "d"])
+        self.assertEqual(regex.search(r"(?=(?P<e>[cd]|(?&e)))", "a"), None)
+        self.assertEqual(regex.search(r"(?>(?P<e>[cd]|(?&e)))", "a"), None)
+        self.assertEqual(regex.search(r"(?r)(?P<e>[cd]|(?&e))", "a"), None)
+        self.assertEqual(regex.search(r"(?r)(?P<e>[cd]|(?&e))", "ac").group(), "c")
+        self.assertEqual(regex.search(r"(?P<e>[cd]|(?&e))", "a",
+          partial=True).span(), (1, 1))
+        self.assertEqual(regex.search(r"(?(DEFINE)(?P<e>x|(?&e)y))(?:(?&e)){e<=1}",
+          "z").group(), "z")
+
     def test_fuzzy_ext(self):
         self.assertEqual(bool(regex.fullmatch(r'(?r)(?:a){e<=1:[a-z]}', 'e')),
           True)

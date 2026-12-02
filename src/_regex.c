@@ -537,6 +537,7 @@ typedef struct RE_State {
     bool match_all; /* Whether to match all of the string ('fullmatch'). */
     bool found_match; /* Whether a POSIX match has been found. */
     bool is_fuzzy; /* Whether the pattern is fuzzy. */
+    ByteStack cstack; /* The group call stack. */
 } RE_State;
 
 /* The PatternObject created from a regular expression. */
@@ -2475,6 +2476,77 @@ Py_LOCAL_INLINE(bool) push_bool(RE_State* state, ByteStack* stack, bool item) {
     return ByteStack_push(state, stack, (BYTE)item);
 }
 
+/* An active group call: the call ref and the text position where it was
+ * called.
+ */
+typedef struct RE_CallEntry {
+    size_t index;
+    Py_ssize_t text_pos;
+} RE_CallEntry;
+
+/* Checks whether the most recent active call of a group was at a text
+ * position. If it was, calling the group there again would be left recursion.
+ */
+static Py_NO_INLINE bool is_call_active(RE_State* state, size_t index,
+  Py_ssize_t text_pos) {
+    RE_CallEntry* entries;
+    size_t i;
+
+    entries = (RE_CallEntry*)state->cstack.storage;
+    i = state->cstack.count / sizeof(RE_CallEntry);
+
+    while (i > 0) {
+        --i;
+
+        if (entries[i].index == index)
+            return entries[i].text_pos == text_pos;
+    }
+
+    return false;
+}
+
+/* Records a call of a group at a text position. */
+static Py_NO_INLINE bool push_call(RE_State* state, size_t index, Py_ssize_t
+  text_pos) {
+    RE_CallEntry entry;
+
+    entry.index = index;
+    entry.text_pos = text_pos;
+
+    return ByteStack_push_block(state, &state->cstack, &entry, sizeof(entry));
+}
+
+/* Discards the record of the most recent call of a group. */
+static Py_NO_INLINE bool drop_call(RE_State* state) {
+    RE_CallEntry entry;
+
+    return ByteStack_pop_block(state, &state->cstack, &entry, sizeof(entry));
+}
+
+/* Moves the record of the most recent call of a group from the call stack to
+ * a stack, so that it can be restored on backtracking.
+ */
+static Py_NO_INLINE bool save_call(RE_State* state, ByteStack* stack) {
+    RE_CallEntry entry;
+
+    if (!ByteStack_pop_block(state, &state->cstack, &entry, sizeof(entry)))
+        return false;
+
+    return ByteStack_push_block(state, stack, &entry, sizeof(entry));
+}
+
+/* Moves a saved record of a call of a group from a stack back to the call
+ * stack.
+ */
+static Py_NO_INLINE bool restore_call(RE_State* state, ByteStack* stack) {
+    RE_CallEntry entry;
+
+    if (!ByteStack_pop_block(state, stack, &entry, sizeof(entry)))
+        return false;
+
+    return ByteStack_push_block(state, &state->cstack, &entry, sizeof(entry));
+}
+
 /* Pushes a Py_ssize_t onto a stack of bytes. */
 Py_LOCAL_INLINE(bool) push_ssize(RE_State* state, ByteStack* stack, Py_ssize_t
   item) {
@@ -3484,6 +3556,7 @@ Py_LOCAL_INLINE(void) init_match(RE_State* state) {
     ByteStack_reset(state, &state->sstack);
     ByteStack_reset(state, &state->bstack);
     ByteStack_reset(state, &state->pstack);
+    ByteStack_reset(state, &state->cstack);
 
     state->search_anchor = state->text_pos;
     state->match_pos = state->text_pos;
@@ -13506,6 +13579,13 @@ advance:
             index = node->values[0];
             next_node = node->next_1.node;
 
+            /* Calling a group again at the same text position while it's
+             * still being called there is left recursion, which would recurse
+             * until it runs out of memory, so treat it as a failure.
+             */
+            if (is_call_active(state, index, state->text_pos))
+                goto backtrack;
+
             /* For the caller. */
             if (!push_groups(state, &state->sstack))
                 return RE_ERROR_MEMORY;
@@ -13518,9 +13598,15 @@ advance:
             if (!push_uint8(state, &state->bstack, RE_OP_GROUP_CALL))
                 return RE_ERROR_MEMORY;
 
+            /* Record the active call. */
+            if (!push_call(state, index, state->text_pos))
+                return RE_ERROR_MEMORY;
+
             /* sstack: caller_groups caller_repeats capture_change return_node
              *
              * bstack: GROUP_CALL
+             *
+             * cstack: entry
              */
 
             /* Clear the repeat guards for the group call. They'll be restored
@@ -13600,6 +13686,12 @@ advance:
             if (return_node) {
                 /* The group was called. */
                 node = return_node;
+
+                /* The call is no longer active. Keep its entry so that it can
+                 * be restored on backtracking.
+                 */
+                if (!save_call(state, &state->bstack))
+                    return RE_ERROR_MEMORY;
 
                 /* For the callee. */
                 if (!push_groups(state, &state->bstack))
@@ -15854,6 +15946,7 @@ backtrack:
             ByteStack_reset(state, &state->sstack);
             ByteStack_reset(state, &state->bstack);
             ByteStack_reset(state, &state->pstack);
+            ByteStack_reset(state, &state->cstack);
             goto start_match;
         case RE_OP_FUZZY: /* Fuzzy matching. */
             TRACE(("%s\n", re_op_text[op]))
@@ -16470,7 +16563,12 @@ backtrack:
             /* sstack: caller_groups caller_repeats capture_change return_node
              *
              * bstack: -
+             *
+             * cstack: entry
              */
+
+            if (!drop_call(state))
+                return RE_ERROR_MEMORY;
 
             if (!drop_pointer(state, &state->sstack))
                 return RE_ERROR_MEMORY;
@@ -16528,6 +16626,10 @@ backtrack:
                 if (!pop_repeats(state, &state->bstack))
                     return RE_ERROR_MEMORY;
                 if (!pop_groups(state, &state->bstack))
+                    return RE_ERROR_MEMORY;
+
+                /* The call is active again. */
+                if (!restore_call(state, &state->bstack))
                     return RE_ERROR_MEMORY;
             } else {
                 if (!push_pointer(state, &state->sstack, NULL))
@@ -18387,6 +18489,7 @@ Py_LOCAL_INLINE(bool) state_init_2(RE_State* state, PatternObject* pattern,
     ByteStack_init(state, &state->sstack);
     ByteStack_init(state, &state->bstack);
     ByteStack_init(state, &state->pstack);
+    ByteStack_init(state, &state->cstack);
 
     /* We might already have some cached storage we can use for bstack. */
     #if defined(Py_GIL_DISABLED)
@@ -18690,6 +18793,7 @@ error:
     ByteStack_fini(state, &state->sstack);
     ByteStack_fini(state, &state->bstack);
     ByteStack_fini(state, &state->pstack);
+    ByteStack_fini(state, &state->cstack);
     re_dealloc(state->active_repeat_indexes);
     re_dealloc(state->group_call_guard_list);
     dealloc_repeats(state->repeats, pattern->repeat_count);
@@ -18847,6 +18951,7 @@ Py_LOCAL_INLINE(void) state_fini(RE_State* state) {
     ByteStack_fini(state, &state->sstack);
     ByteStack_fini(state, &state->bstack);
     ByteStack_fini(state, &state->pstack);
+    ByteStack_fini(state, &state->cstack);
 
     for (i = 0; i < pattern->call_ref_info_count; i++)
         re_dealloc(state->group_call_guard_list[i].spans);
